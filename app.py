@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from time import perf_counter
@@ -8,14 +9,33 @@ import pandas as pd
 import streamlit as st
 
 from anomaly_detector import build_anomaly_figure, generate_synthetic_sensor_data, run_isolation_forest
+from config import SETTINGS
 from library_store import (
     append_case_log,
     load_case_log,
     load_manual_library,
     manual_metadata_map,
+    resolve_manual_path,
     sync_manual_library,
 )
-from query_engine import DEFAULT_MANUALS_DIR, MedAssistEngine, discover_manuals, ingest_manual_files
+from medassist_logging import setup_logging
+from query_engine import (
+    DEFAULT_MANUALS_DIR,
+    MedAssistEngine,
+    discover_manuals,
+    ingest_manual_files,
+    lightweight_status,
+)
+from voice import (
+    play_audio_file,
+    speak_answer,
+    speak_status_message,
+    transcribe_audio,
+    voice_dependencies_available,
+)
+from voice_capture import local_microphone_available, record_until_silence
+
+setup_logging(SETTINGS.log_level)
 
 st.set_page_config(
     page_title="MedAssist Edge",
@@ -27,6 +47,223 @@ st.set_page_config(
 @st.cache_resource(show_spinner=False)
 def get_engine() -> MedAssistEngine:
     return MedAssistEngine()
+
+
+def query_medassist(
+    question: str,
+    selected_manual: dict[str, str] | None,
+    selected_manual_label: str,
+    *,
+    log_case: bool = True,
+) -> dict[str, object] | None:
+    question = question.strip()
+    if not question:
+        return None
+
+    started_at = perf_counter()
+    result = get_engine().answer_with_filters(
+        question,
+        filters={"manual_id": selected_manual["manual_id"]} if selected_manual else None,
+        manual_scope=selected_manual_label,
+    )
+    elapsed = perf_counter() - started_at
+
+    if log_case:
+        append_case_log(
+            question=question,
+            answer=result["answer"],
+            sources=result["sources"],
+            selected_manual_id=selected_manual["manual_id"] if selected_manual else None,
+            selected_manual_label=selected_manual_label,
+            duration_seconds=elapsed,
+        )
+    result["elapsed"] = elapsed
+    return result
+
+
+def submit_question(
+    question: str,
+    selected_manual: dict[str, str] | None,
+    selected_manual_label: str,
+) -> dict[str, object] | None:
+    question = question.strip()
+    if not question:
+        st.warning("Enter or transcribe a question first.")
+        return None
+
+    with st.spinner("Retrieving documentation and querying the local model..."):
+        try:
+            return query_medassist(question, selected_manual, selected_manual_label)
+        except Exception as exc:
+            st.error(str(exc))
+            return None
+
+
+def process_voice_turn(
+    audio_bytes: bytes,
+    audio_suffix: str,
+    selected_manual: dict[str, str] | None,
+    selected_manual_label: str,
+) -> dict[str, object]:
+    with st.status("Voice conversation in progress...", expanded=True) as status:
+        st.write("Listening — transcribing your question...")
+        transcription = transcribe_audio(audio_bytes, suffix=audio_suffix)
+        st.write(f'You said: "{transcription.text}"')
+
+        scope_label = selected_manual_label if selected_manual_label != "All manuals" else "the indexed manuals"
+        st.write(f"Searching {scope_label}...")
+        speak_status_message(f"Searching {scope_label}.")
+        st.write("Searching manuals and generating answer...")
+        result = query_medassist(
+            transcription.text,
+            selected_manual,
+            selected_manual_label,
+        )
+        if result is None:
+            status.update(label="Could not process voice turn", state="error")
+            raise RuntimeError("Transcript was empty after transcription.")
+
+        spoken = None
+        if voice_dependencies_available()["tts"]:
+            st.write("Speaking the answer...")
+            spoken = speak_answer(str(result["answer"]))
+            play_audio_file(spoken.audio_path)
+        else:
+            st.write("TTS unavailable — showing text answer only.")
+
+        status.update(label="Voice turn complete", state="complete")
+
+    turn = {
+        "transcript": transcription.text,
+        "raw_transcript": transcription.raw_text,
+        "language": transcription.language,
+        "stt_seconds": transcription.duration_seconds,
+        "answer": result["answer"],
+        "sources": result["sources"],
+        "citations": result.get("citations", []),
+        "matches": result["matches"],
+        "answer_seconds": result["elapsed"],
+        "evidence_ok": result.get("evidence_ok", True),
+        "procedure_mode": result.get("procedure_mode", False),
+        "audio_path": str(spoken.audio_path) if spoken else None,
+        "spoken_text": spoken.spoken_text if spoken else None,
+        "tts_backend": spoken.backend if spoken else None,
+        "tts_seconds": spoken.duration_seconds if spoken else None,
+    }
+    return turn
+
+
+def render_citations(citations: list[dict[str, object]] | None) -> None:
+    if not citations:
+        return
+    st.subheader("Citations")
+    for citation in citations:
+        tier = citation.get("source_tier", "standard")
+        tier_label = f" · {tier}" if tier and tier != "standard" else ""
+        st.write(f"- {citation.get('label', citation.get('source', 'unknown'))}{tier_label}")
+
+
+def render_query_result_meta(result: dict[str, object]) -> None:
+    if result.get("procedure_mode"):
+        st.caption("Procedure mode — answers prefer numbered steps from the manuals.")
+    if result.get("evidence_ok") is False:
+        st.warning("Low evidence match — answer withheld to avoid guessing.")
+    elif result.get("evidence_ok") is True and SETTINGS.hybrid_search_enabled:
+        st.caption("Hybrid retrieval (vector + keyword) with evidence check passed.")
+
+
+def render_conversation_history(turns: list[dict[str, object]]) -> None:
+    if not turns:
+        return
+
+    st.subheader("Conversation")
+    for index, turn in enumerate(turns, start=1):
+        st.markdown(f"**You ({index})**")
+        st.info(turn["transcript"])
+        st.markdown(f"**MedAssist ({index})**")
+        st.write(turn["answer"])
+        if turn.get("evidence_ok") is False:
+            st.caption("Answer withheld — insufficient manual evidence.")
+        if turn.get("citations"):
+            with st.expander(f"Citations for turn {index}"):
+                for citation in turn["citations"]:
+                    st.write(f"- {citation.get('label', citation)}")
+        elif turn.get("sources"):
+            with st.expander(f"Sources for turn {index}"):
+                for source in turn["sources"]:
+                    st.write(f"- {source}")
+        if turn.get("audio_path"):
+            st.audio(turn["audio_path"], format="audio/wav", autoplay=(index == len(turns)))
+            backend = turn.get("tts_backend", "unknown")
+            st.caption(
+                f"Spoken with {backend} · "
+                f"{turn.get('stt_seconds', 0):.1f}s listen · "
+                f"{turn.get('answer_seconds', 0):.1f}s answer · "
+                f"{turn.get('tts_seconds', 0):.1f}s speech"
+            )
+
+
+def render_answer(
+    result: dict[str, object],
+    *,
+    autoplay: bool = False,
+    voice_turn: dict[str, object] | None = None,
+) -> None:
+    st.subheader("Answer")
+    st.write(result["answer"])
+    st.caption(f"Response time: {result['elapsed']:.1f}s")
+
+    voice_status = voice_dependencies_available()
+    if voice_turn and voice_turn.get("audio_path"):
+        st.audio(voice_turn["audio_path"], format="audio/wav", autoplay=autoplay)
+        st.caption(f"Spoken with {voice_turn.get('tts_backend', 'unknown')} TTS")
+        if voice_turn.get("spoken_text"):
+            with st.expander("Spoken summary"):
+                st.write(voice_turn["spoken_text"])
+    elif voice_status["tts"]:
+        if st.button("Speak answer", use_container_width=False):
+            with st.spinner("Generating speech..."):
+                try:
+                    spoken = speak_answer(str(result["answer"]))
+                    st.session_state.last_spoken_text = spoken.spoken_text
+                    st.session_state.last_audio_path = str(spoken.audio_path)
+                    st.session_state.last_tts_backend = spoken.backend
+                    st.rerun()
+                except Exception as exc:
+                    st.error(str(exc))
+
+        if st.session_state.get("last_audio_path"):
+            backend_label = st.session_state.get("last_tts_backend", "unknown")
+            st.audio(st.session_state["last_audio_path"], format="audio/wav")
+            st.caption(f"Spoken with {backend_label} TTS")
+            if st.session_state.get("last_spoken_text"):
+                with st.expander("Spoken summary"):
+                    st.write(st.session_state["last_spoken_text"])
+    else:
+        st.caption("Text-to-speech unavailable on this machine.")
+
+    if result["sources"]:
+        st.subheader("Retrieved Sources")
+        for source in result["sources"]:
+            st.write(f"- {source}")
+
+    if result["matches"]:
+        with st.expander("See retrieved context"):
+            for index, match in enumerate(result["matches"], start=1):
+                metadata = match.get("metadata", {})
+                score_bits = []
+                if match.get("reranker_score") is not None:
+                    score_bits.append(f"reranker={match['reranker_score']:.2f}")
+                if match.get("fusion_score") is not None:
+                    score_bits.append(f"fusion={match['fusion_score']:.3f}")
+                if match.get("distance") is not None:
+                    score_bits.append(f"distance={match['distance']:.3f}")
+                score_label = f" ({', '.join(score_bits)})" if score_bits else ""
+                st.markdown(
+                    f"**Match {index}: {metadata.get('source', 'unknown')} "
+                    f"(page {metadata.get('page', '?')}){score_label}**"
+                )
+                st.write(match.get("text", ""))
 
 
 def save_uploaded_manual(uploaded_file: st.runtime.uploaded_file_manager.UploadedFile) -> Path:
@@ -48,10 +285,12 @@ def format_manual_label(record: dict[str, str]) -> str:
 def ensure_library_synced() -> list[dict[str, str]]:
     manuals = discover_manuals(DEFAULT_MANUALS_DIR)
     records = load_manual_library()
-    record_paths = {record["source_path"] for record in records}
+    record_paths = {str(resolve_manual_path(record["source_path"])) for record in records}
     manual_paths = {str(path.resolve()) for path in manuals}
 
-    if manual_paths != record_paths:
+    if manual_paths != record_paths or any(
+        "source_tier" not in record or "retrieval_enabled" not in record for record in records
+    ):
         sync_manual_library(manuals)
         records = load_manual_library()
 
@@ -137,12 +376,30 @@ def render_sidebar() -> None:
     st.sidebar.subheader("System Status")
 
     try:
-        status = get_engine().status()
+        status = lightweight_status()
         st.sidebar.metric("Indexed chunks", status["indexed_chunks"])
         st.sidebar.write(f"LLM: `{status['ollama_model']}`")
         st.sidebar.write(f"Embeddings: `{status['embedding_model']}`")
+        hybrid_label = "on" if status.get("hybrid_search", SETTINGS.hybrid_search_enabled) else "off"
+        st.sidebar.write(f"Hybrid search: `{hybrid_label}`")
+        reranker_label = "on" if status.get("reranker_enabled", SETTINGS.reranker_enabled) else "off"
+        st.sidebar.write(f"Reranker: `{reranker_label}`")
     except Exception as exc:
         st.sidebar.error(f"Engine unavailable: {exc}")
+
+    voice_status = voice_dependencies_available()
+    st.sidebar.write(
+        f"Voice STT: `{'ready' if voice_status['stt'] else 'install faster-whisper'}`"
+    )
+    if voice_status["tts"]:
+        st.sidebar.write(f"Voice TTS: `{voice_status['tts_engine']}`")
+    else:
+        st.sidebar.write("Voice TTS: `unavailable`")
+        if SETTINGS.tts_backend == "kokoro" and not voice_status["kokoro_models"]:
+            st.sidebar.caption("Run `make download-kokoro`")
+    st.sidebar.write(
+        f"Local mic: `{'ready' if local_microphone_available() else 'unavailable'}`"
+    )
 
     st.sidebar.metric("Saved manuals", len(manual_records))
     st.sidebar.metric("Recent case logs", len(recent_cases))
@@ -161,18 +418,77 @@ def render_sidebar() -> None:
 
     st.sidebar.subheader("Startup")
     st.sidebar.code(
-        "pip install -r requirements.txt\n"
-        "python ingest.py --reset\n"
-        "streamlit run app.py",
+        "make install\n"
+        "make ingest\n"
+        "make run",
         language="bash",
     )
 
 
+def init_chat_session_state() -> None:
+    defaults = {
+        "conversation_turns": [],
+        "conversation_active": False,
+        "conversation_arm_listening": False,
+        "last_processed_audio_hash": None,
+    }
+    for key, value in defaults.items():
+        if key not in st.session_state:
+            st.session_state[key] = value
+
+
+def handle_conversation_listening(
+    selected_manual: dict[str, str] | None,
+    selected_manual_label: str,
+) -> None:
+    st.markdown(
+        """
+        <div style="padding: 0.75rem 1rem; border-radius: 0.75rem; background: #16324a; margin-bottom: 0.75rem;">
+            <strong>Listening...</strong> Speak your question naturally. MedAssist stops when you pause.
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    try:
+        if local_microphone_available():
+            capture = record_until_silence()
+            audio_bytes = capture.audio_bytes
+            suffix = ".wav"
+        else:
+            st.warning("Local microphone capture unavailable. Use the browser mic below.")
+            audio_clip = st.audio_input("Speak your question", key="conversation_browser_mic")
+            if audio_clip is None:
+                return
+            audio_bytes = audio_clip.getvalue()
+            suffix = Path(audio_clip.name or "recording.wav").suffix
+
+        audio_hash = hashlib.sha256(audio_bytes).hexdigest()
+        if audio_hash == st.session_state.last_processed_audio_hash:
+            st.session_state.conversation_arm_listening = True
+            st.rerun()
+            return
+
+        turn = process_voice_turn(
+            audio_bytes,
+            suffix,
+            selected_manual,
+            selected_manual_label,
+        )
+        st.session_state.conversation_turns.append(turn)
+        st.session_state.last_processed_audio_hash = audio_hash
+        st.session_state.conversation_arm_listening = True
+        st.rerun()
+    except Exception as exc:
+        st.error(str(exc))
+        st.session_state.conversation_arm_listening = False
+
+
 def render_chat_tab() -> None:
     st.title("MedAssist Edge")
-    st.caption(
-        "Ask troubleshooting questions grounded in locally indexed medical device manuals."
-    )
+    st.caption("Chat with your local maintenance assistant — type or use the conversation button.")
+
+    init_chat_session_state()
 
     manual_records = ensure_library_synced()
     manual_options = {"All manuals": None}
@@ -186,70 +502,111 @@ def render_chat_tab() -> None:
     )
     selected_manual = manual_options[selected_manual_label]
 
-    st.markdown(
-        """
-        Sample prompts:
-        - `Siemens X-ray shows error E-47 and no image output`
-        - `How do I troubleshoot repeated low-pressure alarms on an infusion pump?`
-        - `Patient monitor displays intermittent power failure during startup`
-        """
-    )
+    voice_status = voice_dependencies_available()
+    mic_ready = voice_status["stt"] and voice_status["tts"]
 
+    header_left, header_right = st.columns([3, 1])
+    with header_left:
+        if st.session_state.conversation_active:
+            st.success("Voice conversation is active — speak whenever you're ready.")
+        else:
+            st.markdown(
+                "Sample prompts: `Siemens X-ray error E-47 no image output` · "
+                "`WHO tube warm-up procedure` · `Calibration check after maintenance`"
+            )
+    with header_right:
+        if st.session_state.conversation_turns:
+            if st.button("Clear chat", use_container_width=True):
+                st.session_state.conversation_turns = []
+                st.session_state.last_processed_audio_hash = None
+                st.session_state.conversation_arm_listening = False
+                st.rerun()
+
+    render_conversation_history(st.session_state.conversation_turns)
+
+    if st.session_state.conversation_active and st.session_state.conversation_arm_listening:
+        handle_conversation_listening(selected_manual, selected_manual_label)
+
+    st.markdown("##### Message")
     question = st.text_area(
-        "Technician question",
-        height=140,
-        placeholder="Describe the device, symptom, and any error code shown on-screen.",
+        "Message MedAssist",
+        height=96,
+        placeholder="Type a troubleshooting question, or start a voice conversation with the button below.",
+        key="chat_message_input",
+        label_visibility="collapsed",
     )
 
-    ask_col, help_col = st.columns([1, 2])
-    with ask_col:
-        ask = st.button("Ask MedAssist", type="primary", use_container_width=True)
-    with help_col:
-        st.info(
-            "For the first run, place PDFs in `data/manuals`, run `python ingest.py --reset`, "
-            "and make sure Ollama is serving your local model."
-        )
+    action_left, action_mid, action_right = st.columns([1.2, 1.2, 2.6])
+    start_conversation = False
+    stop_conversation = False
+    with action_left:
+        send = st.button("Send", type="primary", use_container_width=True)
+    with action_mid:
+        if st.session_state.conversation_active:
+            stop_conversation = st.button("Stop conversation", use_container_width=True)
+        else:
+            start_conversation = st.button(
+                "Conversation",
+                use_container_width=True,
+                disabled=not mic_ready,
+                help="One tap hands-free mode: speak, pause, and hear the answer. Keeps listening for follow-ups.",
+            )
+    with action_right:
+        if not mic_ready:
+            st.caption("Install voice deps and Kokoro models to enable Conversation.")
+        elif st.session_state.conversation_active:
+            st.caption("Pause speaking when finished — MedAssist detects silence automatically.")
+        else:
+            st.caption("Conversation uses your Mac microphone with auto stop-on-pause.")
 
-    if ask:
+    if stop_conversation:
+        st.session_state.conversation_active = False
+        st.session_state.conversation_arm_listening = False
+        st.rerun()
+
+    if not st.session_state.conversation_active and start_conversation:
+        st.session_state.conversation_active = True
+        st.session_state.conversation_arm_listening = True
+        st.rerun()
+
+    if send and question.strip():
         with st.spinner("Retrieving documentation and querying the local model..."):
             try:
-                started_at = perf_counter()
-                result = get_engine().answer_with_filters(
-                    question,
-                    filters={"manual_id": selected_manual["manual_id"]} if selected_manual else None,
-                )
-                elapsed = perf_counter() - started_at
+                result = query_medassist(question, selected_manual, selected_manual_label)
             except Exception as exc:
                 st.error(str(exc))
                 return
-
-        append_case_log(
-            question=question,
-            answer=result["answer"],
-            sources=result["sources"],
-            selected_manual_id=selected_manual["manual_id"] if selected_manual else None,
-            selected_manual_label=selected_manual_label,
-            duration_seconds=elapsed,
-        )
-
-        st.subheader("Answer")
-        st.write(result["answer"])
-        st.caption(f"Response time: {elapsed:.1f}s")
-
-        if result["sources"]:
-            st.subheader("Retrieved Sources")
-            for source in result["sources"]:
-                st.write(f"- {source}")
-
-        if result["matches"]:
-            with st.expander("See retrieved context"):
-                for index, match in enumerate(result["matches"], start=1):
-                    metadata = match.get("metadata", {})
-                    st.markdown(
-                        f"**Match {index}: {metadata.get('source', 'unknown')} "
-                        f"(page {metadata.get('page', '?')})**"
+        if result:
+            turn = {
+                "transcript": question.strip(),
+                "answer": result["answer"],
+                "sources": result["sources"],
+                "citations": result.get("citations", []),
+                "matches": result["matches"],
+                "answer_seconds": result["elapsed"],
+                "evidence_ok": result.get("evidence_ok", True),
+                "procedure_mode": result.get("procedure_mode", False),
+                "audio_path": None,
+                "spoken_text": None,
+                "tts_backend": None,
+                "stt_seconds": None,
+                "tts_seconds": None,
+            }
+            if voice_status["tts"]:
+                try:
+                    spoken = speak_answer(str(result["answer"]))
+                    turn.update(
+                        {
+                            "audio_path": str(spoken.audio_path),
+                            "spoken_text": spoken.spoken_text,
+                            "tts_backend": spoken.backend,
+                            "tts_seconds": spoken.duration_seconds,
+                        }
                     )
-                    st.write(match.get("text", ""))
+                except Exception as exc:
+                    st.error(str(exc))
+            st.session_state.conversation_turns.append(turn)
+            st.rerun()
 
 
 def render_library_tab() -> None:
@@ -274,6 +631,8 @@ def render_library_tab() -> None:
         "manufacturer",
         "model",
         "device_type",
+        "source_tier",
+        "retrieval_enabled",
         "page_count",
         "file_name",
         "updated_at",

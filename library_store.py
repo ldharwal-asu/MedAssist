@@ -8,9 +8,10 @@ from typing import Any
 
 import fitz
 
-ROOT_DIR = Path(__file__).resolve().parent
-DEFAULT_LIBRARY_PATH = ROOT_DIR / "data" / "library" / "manuals.json"
-DEFAULT_SESSION_LOG_PATH = ROOT_DIR / "data" / "logs" / "cases.jsonl"
+from config import ROOT_DIR, SETTINGS
+
+DEFAULT_LIBRARY_PATH = SETTINGS.library_path
+DEFAULT_SESSION_LOG_PATH = SETTINGS.case_log_path
 
 
 def utc_now_iso() -> str:
@@ -36,12 +37,70 @@ def save_json_file(path: Path, payload: Any) -> None:
     path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
 
+def resolve_manual_path(source_path: str | Path) -> Path:
+    path = Path(source_path)
+    if path.is_absolute():
+        return path.resolve()
+    return (ROOT_DIR / path).resolve()
+
+
 def manual_id_for_path(manual_path: Path) -> str:
     return hashlib.sha1(str(manual_path.resolve()).encode("utf-8")).hexdigest()[:12]
 
 
 def infer_title(manual_path: Path) -> str:
     return manual_path.stem.replace("_", " ").replace("-", " ").strip()
+
+
+def infer_manual_defaults(manual_path: Path) -> dict[str, Any]:
+    """Apply filename-based manifest defaults for known public corpus files."""
+    name = manual_path.name
+    defaults: dict[str, Any] = {
+        "retrieval_enabled": True,
+        "source_tier": "standard",
+    }
+
+    if any(token in name for token in ("Brochure", "Customer_Story")):
+        defaults.update(
+            {
+                "retrieval_enabled": False,
+                "source_tier": "excluded",
+            }
+        )
+    elif name.startswith("WHO_"):
+        defaults.update(
+            {
+                "manufacturer": "WHO",
+                "device_type": "X-ray",
+                "source_tier": "authoritative",
+            }
+        )
+    elif name.startswith("IAEA_"):
+        defaults.update(
+            {
+                "manufacturer": "IAEA",
+                "device_type": "X-ray QC",
+                "source_tier": "authoritative",
+            }
+        )
+    elif name.startswith("FDA_"):
+        defaults.update(
+            {
+                "manufacturer": "FDA",
+                "device_type": "Reference",
+                "source_tier": "reference",
+            }
+        )
+    elif "Siemens" in name or name.startswith("Siemens_"):
+        defaults.update(
+            {
+                "manufacturer": "Siemens",
+                "device_type": "X-ray",
+                "source_tier": "reference",
+            }
+        )
+
+    return defaults
 
 
 def page_count_for_manual(manual_path: Path) -> int | None:
@@ -70,46 +129,63 @@ def sync_manual_library(
     path: Path = DEFAULT_LIBRARY_PATH,
 ) -> list[dict[str, Any]]:
     existing_records = load_manual_library(path)
-    existing_by_source = {record["source_path"]: record for record in existing_records}
+    existing_by_path = {
+        str(resolve_manual_path(record["source_path"])): record for record in existing_records
+    }
+    existing_by_name = {record.get("file_name", ""): record for record in existing_records}
     synced_records: list[dict[str, Any]] = []
     metadata = shared_metadata or {}
 
     for manual_path in manual_paths:
-        source_path = str(manual_path.resolve())
-        existing = existing_by_source.get(source_path, {})
+        resolved_path = str(Path(manual_path).resolve())
+        existing = existing_by_path.get(resolved_path) or existing_by_name.get(manual_path.name, {})
         timestamp = utc_now_iso()
+        filename_defaults = infer_manual_defaults(manual_path)
 
         record = {
             "manual_id": existing.get("manual_id", manual_id_for_path(manual_path)),
             "title": metadata.get("title") or existing.get("title") or infer_title(manual_path),
-            "manufacturer": metadata.get("manufacturer") or existing.get("manufacturer") or "",
+            "manufacturer": (
+                metadata.get("manufacturer")
+                or existing.get("manufacturer")
+                or filename_defaults.get("manufacturer", "")
+            ),
             "model": metadata.get("model") or existing.get("model") or "",
-            "device_type": metadata.get("device_type") or existing.get("device_type") or "",
+            "device_type": (
+                metadata.get("device_type")
+                or existing.get("device_type")
+                or filename_defaults.get("device_type", "")
+            ),
             "notes": metadata.get("notes") or existing.get("notes") or "",
+            "source_tier": existing.get("source_tier", filename_defaults.get("source_tier", "standard")),
+            "retrieval_enabled": existing.get(
+                "retrieval_enabled", filename_defaults.get("retrieval_enabled", True)
+            ),
             "file_name": manual_path.name,
-            "source_path": source_path,
+            "source_path": str(Path("data/manuals") / manual_path.name),
             "extension": manual_path.suffix.lower(),
             "file_size_bytes": manual_path.stat().st_size if manual_path.exists() else 0,
             "page_count": page_count_for_manual(manual_path),
             "created_at": existing.get("created_at", timestamp),
             "updated_at": timestamp,
         }
-        existing_by_source[source_path] = record
         synced_records.append(record)
 
-    save_manual_library(list(existing_by_source.values()), path)
+    save_manual_library(synced_records, path)
     return synced_records
 
 
 def manual_metadata_map(path: Path = DEFAULT_LIBRARY_PATH) -> dict[str, dict[str, Any]]:
     metadata_by_path: dict[str, dict[str, Any]] = {}
     for record in load_manual_library(path):
-        metadata_by_path[record["source_path"]] = {
+        metadata_by_path[str(resolve_manual_path(record["source_path"]))] = {
             "manual_id": record["manual_id"],
             "manual_title": record.get("title", ""),
             "manufacturer": record.get("manufacturer", ""),
             "model": record.get("model", ""),
             "device_type": record.get("device_type", ""),
+            "source_tier": record.get("source_tier", "standard"),
+            "retrieval_enabled": bool(record.get("retrieval_enabled", True)),
         }
     return metadata_by_path
 

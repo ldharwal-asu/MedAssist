@@ -1,0 +1,6 @@
+{
+  "indexed_chunks": 2558,
+  "collection": "medassist_manuals",
+  "embedding_model": "all-MiniLM-L6-v2",
+  "hybrid_search": true
+}

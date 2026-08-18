@@ -1,0 +1,122 @@
+[
+  {
+    "id": "who-tube-warmup",
+    "question": "What is the tube warm-up procedure for x-ray equipment?",
+    "expected_sources": ["WHO_XRay"],
+    "tags": ["procedure", "who"]
+  },
+  {
+    "id": "who-darkroom",
+    "question": "How should a darkroom be maintained for x-ray film processing?",
+    "expected_sources": ["WHO_XRay"],
+    "tags": ["maintenance", "who"]
+  },
+  {
+    "id": "who-safety",
+    "question": "What electrical safety checks are recommended during x-ray maintenance?",
+    "expected_sources": ["WHO_XRay"],
+    "tags": ["safety", "who"]
+  },
+  {
+    "id": "iaea-qc-kvp",
+    "question": "How do you perform a kVp accuracy QC test in diagnostic radiology?",
+    "expected_sources": ["IAEA_HHS_47"],
+    "tags": ["qc", "iaea", "procedure"]
+  },
+  {
+    "id": "iaea-qc-light",
+    "question": "What is the basic quality control test for light beam alignment?",
+    "expected_sources": ["IAEA_HHS_47"],
+    "tags": ["qc", "iaea"]
+  },
+  {
+    "id": "iaea-remote-qc",
+    "question": "What is remote automated quality control for radiography?",
+    "expected_sources": ["IAEA_HHS_39"],
+    "tags": ["qc", "iaea"]
+  },
+  {
+    "id": "who-spec-storage",
+    "question": "How should medical devices be stored according to WHO technical specifications?",
+    "expected_sources": ["WHO_User_Guide"],
+    "tags": ["who", "specification"]
+  },
+  {
+    "id": "error-e47",
+    "question": "Siemens x-ray error E-47 no image output troubleshooting",
+    "expected_sources": ["WHO_XRay", "Siemens"],
+    "tags": ["error-code"]
+  },
+  {
+    "id": "collimator",
+    "question": "How do you check collimator alignment during maintenance?",
+    "expected_sources": ["WHO_XRay", "IAEA_HHS_47"],
+    "tags": ["maintenance", "procedure"]
+  },
+  {
+    "id": "generator-earth",
+    "question": "What grounding or earth continuity checks apply to an x-ray generator?",
+    "expected_sources": ["WHO_XRay"],
+    "tags": ["safety", "electrical"]
+  },
+  {
+    "id": "film-screen-contact",
+    "question": "How is film-screen contact tested in radiography QC?",
+    "expected_sources": ["IAEA_HHS_47"],
+    "tags": ["qc", "iaea"]
+  },
+  {
+    "id": "exposure-reproducibility",
+    "question": "What is the procedure for exposure reproducibility testing?",
+    "expected_sources": ["IAEA_HHS_47"],
+    "tags": ["qc", "procedure"]
+  },
+  {
+    "id": "fda-maude",
+    "question": "Where can I find official FDA device event reporting sources?",
+    "expected_sources": ["FDA_Device"],
+    "tags": ["reference"]
+  },
+  {
+    "id": "siemens-docs",
+    "question": "Where are official Siemens x-ray documentation sources?",
+    "expected_sources": ["Siemens_XRay"],
+    "tags": ["reference"]
+  },
+  {
+    "id": "tube-filament",
+    "question": "What maintenance steps relate to x-ray tube filament circuits?",
+    "expected_sources": ["WHO_XRay"],
+    "tags": ["maintenance", "who"]
+  },
+  {
+    "id": "grid-alignment",
+    "question": "How should an anti-scatter grid be inspected or maintained?",
+    "expected_sources": ["WHO_XRay", "IAEA_HHS_47"],
+    "tags": ["maintenance"]
+  },
+  {
+    "id": "calibration-after-service",
+    "question": "What calibration checks are needed after x-ray maintenance?",
+    "expected_sources": ["WHO_XRay", "IAEA_HHS_47"],
+    "tags": ["calibration", "procedure"]
+  },
+  {
+    "id": "timer-accuracy",
+    "question": "How is x-ray timer accuracy tested in basic QC?",
+    "expected_sources": ["IAEA_HHS_47"],
+    "tags": ["qc", "iaea"]
+  },
+  {
+    "id": "lead-apron",
+    "question": "What inspections are recommended for lead aprons and protective gear?",
+    "expected_sources": ["WHO_XRay", "IAEA_HHS_47"],
+    "tags": ["safety"]
+  },
+  {
+    "id": "high-voltage-cables",
+    "question": "What should be checked on high voltage cables for x-ray systems?",
+    "expected_sources": ["WHO_XRay"],
+    "tags": ["maintenance", "electrical"]
+  }
+]

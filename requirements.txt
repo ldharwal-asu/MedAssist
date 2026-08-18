@@ -1,9 +1,18 @@
-streamlit>=1.44
-chromadb>=0.5
-ollama>=0.4
-pymupdf>=1.25
-sentence-transformers>=3.0
-scikit-learn>=1.5
-plotly>=5.24
-pandas>=2.2
-numpy>=2.0
+# MedAssist Edge — pinned runtime dependencies
+# Python 3.12 recommended (3.14 crashes with ChromaDB on macOS)
+
+streamlit==1.44.1
+chromadb==0.6.3
+ollama==0.4.7
+pymupdf==1.25.5
+sentence-transformers==3.4.1
+scikit-learn==1.6.1
+plotly==5.24.1
+pandas==2.2.3
+numpy==2.2.4
+pytest==8.3.5
+faster-whisper==1.1.1
+kokoro-onnx>=0.4.9
+soundfile>=0.13.1
+sounddevice>=0.5.1
+rank-bm25==0.2.2

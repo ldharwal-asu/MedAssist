@@ -3,14 +3,9 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from query_engine import (
-    DEFAULT_CHROMA_DIR,
-    DEFAULT_COLLECTION,
-    DEFAULT_EMBED_MODEL,
-    DEFAULT_MANUALS_DIR,
-    discover_manuals,
-    ingest_manual_files,
-)
+from config import SETTINGS
+from library_store import manual_metadata_map, sync_manual_library
+from query_engine import discover_manuals, ingest_manual_files
 
 
 def parse_args() -> argparse.Namespace:
@@ -20,35 +15,35 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--manuals-dir",
         type=Path,
-        default=DEFAULT_MANUALS_DIR,
+        default=SETTINGS.manuals_dir,
         help="Directory containing PDF, TXT, or Markdown manuals.",
     )
     parser.add_argument(
         "--persist-dir",
         type=Path,
-        default=DEFAULT_CHROMA_DIR,
+        default=SETTINGS.chroma_dir,
         help="Directory used by ChromaDB for persistent storage.",
     )
     parser.add_argument(
         "--collection",
-        default=DEFAULT_COLLECTION,
+        default=SETTINGS.collection_name,
         help="Chroma collection name.",
     )
     parser.add_argument(
         "--embedding-model",
-        default=DEFAULT_EMBED_MODEL,
+        default=SETTINGS.embed_model,
         help="Sentence Transformers model name used for embeddings.",
     )
     parser.add_argument(
         "--chunk-size",
         type=int,
-        default=750,
+        default=SETTINGS.chunk_size,
         help="Target characters per chunk.",
     )
     parser.add_argument(
         "--chunk-overlap",
         type=int,
-        default=150,
+        default=SETTINGS.chunk_overlap,
         help="Chunk overlap in characters.",
     )
     parser.add_argument(
@@ -66,6 +61,7 @@ def main() -> None:
         print(f"No manuals found in {args.manuals_dir}")
         return
 
+    sync_manual_library(manuals)
     result = ingest_manual_files(
         manuals,
         persist_dir=args.persist_dir,
@@ -74,6 +70,7 @@ def main() -> None:
         chunk_size=args.chunk_size,
         chunk_overlap=args.chunk_overlap,
         reset=args.reset,
+        metadata_by_path=manual_metadata_map(),
     )
 
     for item in result["files"]:
